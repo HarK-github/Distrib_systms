@@ -13,7 +13,8 @@
 6. [Packaging as a Standalone Fat JAR (`maven-assembly-plugin`)](#6-packaging-as-a-standalone-fat-jar-maven-assembly-plugin)
 7. [Running 4 JVM Instances Side-by-Side](#7-running-4-jvm-instances-side-by-side)
 8. [Extra Real-World Context & Edge Cases](#8-extra-real-world-context--edge-cases)
-9. [Grouped Lecture Screenshots Reference](#grouped-lecture-screenshots-reference)
+9. [Common Questions & Runtime Gotchas](#9-common-questions--runtime-gotchas)
+10. [Grouped Lecture Screenshots Reference](#grouped-lecture-screenshots-reference)
 
 ---
 
@@ -317,11 +318,11 @@ flowchart TD
 
 ## 8. Extra Real-World Context & Edge Cases
 
-### 1. Why `/election` Must Exist Beforehand (`KeeperException.NoNodeException`)
-ZooKeeper's `create(path, ...)` API is **not recursive** (unlike `mkdir -p`):
-- Creating `"/election/c_"` requires the parent ZNode `"/election"` to already exist as a **Persistent** ZNode.
-- If `"/election"` does not exist when `volunteerForLeadership()` runs, ZooKeeper throws `org.apache.zookeeper.KeeperException.NoNodeException` (`KeeperErrorCode = NoNode for /election/c_`).
-- Before running the 4 instances, ensure `/election` exists via `zkCli.sh` (`create /election ""`) or create it idempotently in application startup code (`exists("/election", false) == null` -> `create("/election", ..., CreateMode.PERSISTENT)`).
+### 1. Which ZNode Java Creates vs. Manual Setup (`KeeperException.NoNodeException`)
+ZooKeeper's `create(path, ...)` API is **not recursive** (unlike `mkdir -p`), so responsibilities are split between setup and runtime:
+- **What Java creates:** `volunteerForLeadership()` only creates the **candidate** child ZNode (`/election/c_...` with `CreateMode.EPHEMERAL_SEQUENTIAL`).
+- **What must already exist:** The parent ZNode `"/election"` must exist beforehand as a **Persistent** ZNode. If it is missing when `volunteerForLeadership()` runs, ZooKeeper throws `org.apache.zookeeper.KeeperException.NoNodeException` (`KeeperErrorCode = NoNode for /election/c_`).
+- **Manual vs. Production setup:** For local testing, create `/election` once via `zkCli.sh` (`create /election ""`). In production, automate it idempotently at startup by checking `zooKeeper.exists("/election", false) == null` and creating it with `CreateMode.PERSISTENT`—wrapping that `create(...)` in a `try/catch` for `KeeperException.NodeExistsException` in case two nodes race to initialize `/election` simultaneously.
 - Also note: an **Ephemeral** ZNode can **never** have children in ZooKeeper—parent namespace ZNodes like `/election` must always be `PERSISTENT`.
 
 ### 2. Why `watch = false` Means Automatic Re-Election Is Not Wired Yet
@@ -341,6 +342,29 @@ Both `volunteerForLeadership()` and `electLeader()` declare `throws KeeperExcept
 | :--- | :--- | :--- |
 | **`KeeperException`** | `org.apache.zookeeper` | A **ZooKeeper protocol or server-state error**. Subclasses identify the exact cause: `NoNodeException` (parent `/election` missing), `NodeExistsException`, `ConnectionLossException` (network glitch during request), or `SessionExpiredException` (session timed out). |
 | **`InterruptedException`** | `java.lang` | A **local JVM thread-interruption signal**. Thrown when another thread interrupts the current thread while it is blocked waiting for a synchronous ZooKeeper response (`create`, `getChildren`) or blocked inside `zooKeeper.wait()` / `zooKeeper.close()`. |
+
+---
+
+## 9. Common Questions & Runtime Gotchas
+
+### 1. Why a Force-Killed Run #1 Still Appeared as Leader to Run #2 (`minSessionTimeout`)
+If you force-kill Run #1 from an IDE (instead of letting it shut down cleanly), the JVM exits abruptly without calling `zooKeeper.close()`:
+- Because ZooKeeper never received an explicit session-close packet, it waits for the session timeout to expire before deleting Run #1's `EPHEMERAL_SEQUENTIAL` ZNode.
+- Even if your client requests a shorter timeout, ZooKeeper enforces **`minSessionTimeout = 2 * tickTime`** (with the default `tickTime = 2000ms`, that floor is **`4000ms` / 4 seconds**).
+- If you restart Run #2 within **1–2 seconds**, Run #1's old `c_...` ZNode is still present in ZooKeeper, so Run #2 sees that stale ZNode as the leader until the 4-second timeout elapses.
+
+### 2. Why Sequence Numbers Never Reset (Retired Numbers)
+Even across `zkServer` restarts, new candidates continue incrementing (`c_0000000004`, `c_0000000005`, ...) rather than starting back at `0`:
+- **`/election` persists its child counter** in ZooKeeper's on-disk transaction logs/snapshots (`logs/version-2/`), so restarting `zkServer` preserves the counter.
+- **Signed 32-bit `int` capacity:** Sequence suffixes use a signed 32-bit integer (max `2,147,483,647`), which lasts **over 40 years** even at **100 crashes/minute**.
+- **Why numbers are retired:** Never reusing sequence numbers prevents a stale/reconnecting node from hijacking an older identity and preserves **monotonic fencing tokens** across elections.
+- **When it resets:** Only deleting the `/election` ZNode itself or wiping ZooKeeper's `logs/` directory resets the counter to `0`.
+
+### 3. Java 16+ / 25 `javac` Compilation Collision (`org.apache.jute.Record` vs. `java.lang.Record`)
+When compiling directly with `javac` on **Java 16+ (including Java 25)** against the `zookeeper-3.4.12.jar` shipped in the binary release archive:
+- That archive JAR bundles `.java` source files (`Stat.java`, `ACL.java`, `Id.java`) alongside compiled `.class` files.
+- If `javac` scans those bundled `.java` files on the classpath, `org.apache.jute.Record` collides with `java.lang.Record` (introduced in Java 16).
+- **Clean fixes:** Compile via Maven (which resolves the clean `.m2` repository artifact) or pass **`javac -implicit:none`** so `javac` does not compile or inspect implicit source files inside dependency JARs.
 
 ---
 

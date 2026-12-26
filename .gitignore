@@ -1,0 +1,9 @@
+# Build outputs
+distr/target/
+*.class
+
+# Editor & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
